@@ -22,9 +22,9 @@
 //!
 //! * `client`: Enable [`client`] interfaces.
 //! * `client-legacy`: Enable the legacy
-//!   [`Client`][crate::client::legacy::Client] implementation.
-//! * `client-legacy-http-connector`: Enable the legacy
-//!   [`HttpConnector`][crate::client::legacy::connect::HttpConnector].
+//!   [`Client`][crate::client::legacy::Client] implementation. The built-in
+//!   `HttpConnector` is available with the `tokio` feature on targets other
+//!   than Wasm and Fuchsia.
 //! * `client-pool`: Enable [`client::pool`]. This submodule contains
 //!   interfaces for constructing connection pools.
 //! * `client-proxy`: Enable [`client::proxy`].

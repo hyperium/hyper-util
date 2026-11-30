@@ -27,10 +27,8 @@ http-body = "1.0.0"
 httparse = { version = "1", optional = true }
 hyper = "1.9.0"
 ipnet = { version = "2.9", optional = true }
-libc = { version = "0.2", optional = true }
 percent-encoding = { version = "2.3", optional = true }
 pin-project-lite = "0.2.4"
-socket2 = { version = "0.6", optional = true, features = ["all"] }
 tracing = { version = "0.1.36", default-features = false, features = ["std"], optional = true }
 tokio = { version = "1.49", optional = true, default-features = false  }
 tower-layer = { version = "0.3", optional = true }
@@ -50,6 +48,13 @@ pretty_env_logger = "0.5"
 tracing-core = "0.1.29"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
 
+# Keep the built-in TCP connector available where Tokio networking is supported.
+# Cargo resolver 2 or newer keeps these dependency features off other targets.
+[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies]
+libc = { version = "0.2", optional = true }
+socket2 = { version = "0.6", optional = true, features = ["all"] }
+tokio = { version = "1.49", optional = true, default-features = false, features = ["net"] }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 pnet_datalink = "0.35.0"
 
@@ -66,7 +71,6 @@ default = []
 full = [
     "client",
     "client-legacy",
-    "client-legacy-http-connector",
     "client-pool",
     "client-proxy",
     "client-proxy-system",
@@ -81,8 +85,7 @@ full = [
 ]
 
 client = ["hyper/client", "dep:tracing", "dep:futures-channel", "dep:tower-service"]
-client-legacy = ["client", "tokio/sync", "dep:futures-util", "dep:httparse", "dep:sync_wrapper"]
-client-legacy-http-connector = ["dep:libc", "dep:socket2", "tokio/net"]
+client-legacy = ["client", "tokio/sync", "dep:futures-util", "dep:httparse", "dep:sync_wrapper", "dep:libc", "dep:socket2"]
 client-pool = ["client", "dep:futures-util", "dep:slab", "dep:tower-layer", "tokio/sync"]
 client-proxy = ["client", "dep:base64", "dep:ipnet", "dep:percent-encoding"]
 client-proxy-system = ["dep:system-configuration", "dep:windows-registry"]
