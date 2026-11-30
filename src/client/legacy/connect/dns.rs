@@ -30,10 +30,10 @@ use std::{fmt, io, vec};
 use tokio::task::JoinHandle;
 use tower_service::Service;
 
-#[cfg(feature = "client-legacy-http-connector")]
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
-#[cfg(feature = "client-legacy-http-connector")]
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 pub(super) use self::sealed::Resolve;
 
 /// A domain name to resolve into IP addresses.
@@ -183,7 +183,7 @@ pub(super) struct SocketAddrs {
     iter: vec::IntoIter<SocketAddr>,
 }
 
-#[cfg(feature = "client-legacy-http-connector")]
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 impl SocketAddrs {
     pub(super) fn new(addrs: Vec<SocketAddr>) -> Self {
         SocketAddrs {
@@ -268,7 +268,7 @@ impl Iterator for SocketAddrs {
     }
 }
 
-#[cfg(all(feature = "client-legacy-http-connector"))]
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 mod sealed {
     use std::task::{self, Poll};
 
@@ -305,7 +305,7 @@ mod sealed {
     }
 }
 
-#[cfg(feature = "client-legacy-http-connector")]
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 pub(super) async fn resolve<R>(resolver: &mut R, name: Name) -> Result<R::Addrs, R::Error>
 where
     R: Resolve,
@@ -314,7 +314,7 @@ where
     resolver.resolve(name).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "fuchsia"))))]
 mod tests {
     use super::*;
 
