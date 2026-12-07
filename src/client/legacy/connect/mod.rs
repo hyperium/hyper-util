@@ -3,8 +3,8 @@
 //! This module contains:
 //!
 //! - A default [`HttpConnector`][] that does DNS resolution and establishes
-//!   connections over TCP. This connector is gated behind the
-//!   `client-legacy-http-connector` feature flag.
+//!   connections over TCP. This connector is available with the `tokio`
+//!   feature on targets other than Wasm and Fuchsia.
 //! - Types to build custom connectors.
 //!
 //! # Connectors
@@ -73,12 +73,18 @@ use std::{
 
 use ::http::Extensions;
 
-#[cfg(all(feature = "client-legacy-http-connector", feature = "tokio"))]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 pub use self::http::{HttpConnector, HttpInfo};
 
 #[cfg(feature = "tokio")]
 pub mod dns;
-#[cfg(all(feature = "client-legacy-http-connector", feature = "tokio"))]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 mod http;
 
 pub mod proxy;
