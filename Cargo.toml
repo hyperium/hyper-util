@@ -62,7 +62,7 @@ pnet_datalink = "0.35.0"
 system-configuration = { version = "0.8", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-registry = { version = ">=0.3, <0.7", optional = true }
+windows-registry = { version = ">=0.3, <0.102", optional = true }
 
 [features]
 default = []
