@@ -1640,6 +1640,21 @@ mod tests {
         }
     }
 
+    /// Returns true if a connection to the RFC 6666 discard prefix times out.
+    ///
+    /// Some networks reject the connection at once instead of dropping the
+    /// packets. Tests that need an address that never answers must check this.
+    fn discard_prefix_is_silent() -> bool {
+        let addr: std::net::SocketAddr = "[100::1]:80".parse().unwrap();
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => true,
+            result => {
+                eprintln!("RFC 6666 discard prefix is not silent: {result:?}");
+                false
+            }
+        }
+    }
+
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
     async fn test_happy_eyeballs_v2_staggered_fallback() {
@@ -1752,7 +1767,7 @@ mod tests {
         use std::net::{IpAddr, Ipv6Addr, SocketAddr};
         use std::time::Instant;
 
-        if !can_run_happy_eyeballs_v2_test() {
+        if !can_run_happy_eyeballs_v2_test() || !discard_prefix_is_silent() {
             eprintln!(
                 "Skipping test_happy_eyeballs_v2_staggers_within_family: network requirements not met"
             );
@@ -1795,12 +1810,15 @@ mod tests {
     /// If an attempt fails while others are in flight, the next attempt
     /// starts without waiting for the rest of the connection attempt delay.
     #[cfg_attr(miri, ignore)]
+    // Windows retries the SYN after a reset, so a refused connection to a
+    // closed local port does not fail at once.
+    #[cfg_attr(windows, ignore = "a refused connection is slow to fail on Windows")]
     #[tokio::test]
     async fn test_happy_eyeballs_v2_failed_attempt_starts_next() {
         use std::net::{IpAddr, Ipv6Addr, SocketAddr};
         use std::time::Instant;
 
-        if !can_run_happy_eyeballs_v2_test() {
+        if !can_run_happy_eyeballs_v2_test() || !discard_prefix_is_silent() {
             eprintln!(
                 "Skipping test_happy_eyeballs_v2_failed_attempt_starts_next: network requirements not met"
             );
@@ -1847,7 +1865,7 @@ mod tests {
         use std::net::{IpAddr, Ipv6Addr, SocketAddr};
         use std::time::Instant;
 
-        if !can_run_happy_eyeballs_v2_test() {
+        if !can_run_happy_eyeballs_v2_test() || !discard_prefix_is_silent() {
             eprintln!(
                 "Skipping test_happy_eyeballs_v2_connect_timeout_is_overall_deadline: network requirements not met"
             );
