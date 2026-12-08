@@ -508,8 +508,10 @@ impl DomainMatcher {
     // * https://curl.se/libcurl/c/CURLOPT_NOPROXY.html
     // * https://github.com/curl/curl/issues/1208
     fn contains(&self, domain: &str) -> bool {
+        let domain = strip_trailing_dot(domain);
         let domain_len = domain.len();
         for d in &self.0 {
+            let d = strip_trailing_dot(d);
             if d.eq_ignore_ascii_case(domain)
                 || d.strip_prefix('.')
                     .map_or(false, |s| s.eq_ignore_ascii_case(domain))
@@ -533,6 +535,13 @@ impl DomainMatcher {
             }
         }
         false
+    }
+}
+
+fn strip_trailing_dot(name: &str) -> &str {
+    match name.strip_suffix('.') {
+        Some(stripped) if !stripped.is_empty() => stripped,
+        _ => name,
     }
 }
 
@@ -601,6 +610,18 @@ mod tests {
     fn test_no_proxy_wildcard() {
         let no_proxy = NoProxy::from_string("*");
         assert!(no_proxy.contains("any.where"));
+    }
+
+    #[test]
+    fn test_no_proxy_trailing_dot() {
+        let no_proxy = NoProxy::from_string("example.com,.example.org.");
+        assert!(no_proxy.contains("example.com"));
+        assert!(no_proxy.contains("example.com."));
+        assert!(no_proxy.contains("sub.example.com."));
+        assert!(no_proxy.contains("example.org"));
+        assert!(no_proxy.contains("sub.example.org"));
+        assert!(no_proxy.contains("sub.example.org."));
+        assert!(!no_proxy.contains("example.net."));
     }
 
     #[test]
