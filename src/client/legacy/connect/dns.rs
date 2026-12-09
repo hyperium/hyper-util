@@ -259,33 +259,47 @@ impl SocketAddrs {
         self.iter.as_slice().len()
     }
 
-    /// Create an interleaved address iterator per RFC 8305 (Happy Eyeballs v2) Section 4.
+    /// Create an interleaved address iterator per [RFC 8305, Section 4].
     ///
     /// Takes `first_family_count` addresses from the preferred family,
     /// then interleaves remaining addresses: one fallback, one preferred, repeat.
     ///
     /// Input:  `[v6_1, v6_2, v4_1, v4_2]` (IPv6 preferred)
     /// Output: `[v6_1, v4_1, v6_2, v4_2]` (with `first_family_count=1`)
+    ///
+    /// [RFC 8305, Section 4]: https://www.rfc-editor.org/info/rfc8305/#section-4
     pub(super) fn interleave_by_family(self, first_family_count: usize) -> InterleavedAddrs {
         InterleavedAddrs::new(self, first_family_count)
     }
 }
 
-/// Iterator over addresses interleaved by family per RFC 8305 (Happy Eyeballs v2).
+/// Iterator over addresses interleaved by family per [RFC 8305, Section 4]:
+///
+/// > Next, the client SHOULD modify the ordered list to interleave address
+/// > families. Whichever address family is first in the list should be
+/// > followed by an address of the other address family; that is, if the
+/// > first address in the sorted list is IPv6, then the first IPv4 address
+/// > should be moved up in the list to be second in the list. An
+/// > implementation MAY want to favor one address family more by allowing
+/// > multiple addresses of that family to be attempted before trying the
+/// > other family. The number of contiguous addresses of the first
+/// > address family will be referred to as the "First Address Family
+/// > Count" and can be a configurable value.
+///
+/// [RFC 8305, Section 4]: https://www.rfc-editor.org/info/rfc8305/#section-4
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 pub(super) struct InterleavedAddrs {
     inner: vec::IntoIter<SocketAddr>,
-    total: usize,
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 impl InterleavedAddrs {
     fn new(addrs: SocketAddrs, first_family_count: usize) -> Self {
         let addrs: Vec<_> = addrs.iter.collect();
-        let total = addrs.len();
 
         if addrs.is_empty() {
             return InterleavedAddrs {
                 inner: Vec::new().into_iter(),
-                total: 0,
             };
         }
 
@@ -298,7 +312,7 @@ impl InterleavedAddrs {
             addrs.into_iter().partition(|a| a.is_ipv4())
         };
 
-        let mut result = Vec::with_capacity(total);
+        let mut result = Vec::with_capacity(preferred.len() + fallback.len());
 
         // Take first_family_count from preferred
         let take_count = first_family_count.min(preferred.len());
@@ -322,16 +336,11 @@ impl InterleavedAddrs {
 
         InterleavedAddrs {
             inner: result.into_iter(),
-            total,
         }
-    }
-
-    /// Total number of addresses (original count before any iteration).
-    pub(super) fn total(&self) -> usize {
-        self.total
     }
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
 impl Iterator for InterleavedAddrs {
     type Item = SocketAddr;
 
@@ -346,7 +355,13 @@ impl Iterator for InterleavedAddrs {
     }
 }
 
-impl ExactSizeIterator for InterleavedAddrs {}
+#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+impl ExactSizeIterator for InterleavedAddrs {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
 
 impl Iterator for SocketAddrs {
     type Item = SocketAddr;
@@ -559,5 +574,29 @@ mod tests {
 
         // v4 preferred: v4, v6, v4, v6
         assert_eq!(result, vec![v4_1, v6_1, v4_2, v6_2]);
+    }
+
+    #[test]
+    fn test_interleave_by_family_exact_size_iterator() {
+        let v6_1: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let v4_1: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let v6_2: SocketAddr = "[2001:db8::2]:80".parse().unwrap();
+
+        let mut iter = SocketAddrs::new(vec![v6_1, v6_2, v4_1]).interleave_by_family(1);
+        assert_eq!(iter.len(), 3);
+        assert_eq!(iter.size_hint(), (3, Some(3)));
+
+        assert_eq!(iter.next(), Some(v6_1));
+        assert_eq!(iter.len(), 2);
+        assert_eq!(iter.size_hint(), (2, Some(2)));
+
+        assert_eq!(iter.next(), Some(v4_1));
+        assert_eq!(iter.len(), 1);
+        assert_eq!(iter.size_hint(), (1, Some(1)));
+
+        assert_eq!(iter.next(), Some(v6_2));
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
     }
 }

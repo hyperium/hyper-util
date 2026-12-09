@@ -391,10 +391,6 @@ impl<R> HttpConnector<R> {
     /// Default is 300 milliseconds.
     ///
     /// [RFC 6555]: https://tools.ietf.org/html/rfc6555
-    #[deprecated(
-        since = "0.1.22",
-        note = "Use set_connection_attempt_delay for Happy Eyeballs v2 (RFC 8305) support"
-    )]
     #[inline]
     pub fn set_happy_eyeballs_timeout(&mut self, dur: Option<Duration>) {
         self.config_mut().happy_eyeballs_timeout = dur;
@@ -877,7 +873,7 @@ impl<'a> ConnectingTcpV2<'a> {
         let addresses = remote_addrs
             .filter_by_local_address(config.local_address_ipv4, config.local_address_ipv6)
             .interleave_by_family(config.first_address_family_count as usize);
-        let total_addrs = addresses.total();
+        let total_addrs = addresses.len();
 
         Self {
             addresses,
@@ -906,7 +902,7 @@ impl<'a> ConnectingTcpV2<'a> {
                     match result {
                         Ok(stream) => return Poll::Ready(Ok(stream)),
                         Err(e) => {
-                            trace!("connect error: {:?}", e);
+                            trace!(error = ?e, "connect error");
                             first_error.get_or_insert(e);
                             // Do not wait for the rest of the delay after a failure.
                             let earliest = last_attempt_started + MIN_CONNECTION_ATTEMPT_DELAY;
@@ -938,7 +934,7 @@ impl<'a> ConnectingTcpV2<'a> {
                             self.connection_attempt_delay
                         }
                         Err(e) => {
-                            trace!("connect error: {:?}", e);
+                            trace!(error = ?e, "connect error");
                             first_error.get_or_insert(e);
                             MIN_CONNECTION_ATTEMPT_DELAY
                         }
@@ -972,10 +968,10 @@ impl<'a> ConnectingTcpV2<'a> {
     ) -> Result<BoxTcpConnecting, ConnectError> {
         let addr = self.addresses.next().expect("an address is left");
         debug!(
-            "Happy Eyeballs v2: starting connection {}/{} to {}",
-            self.total_addrs - self.addresses.len(),
-            self.total_addrs,
-            addr
+            attempt = self.total_addrs - self.addresses.len(),
+            total_addrs = self.total_addrs,
+            %addr,
+            "Happy Eyeballs v2: starting connection",
         );
 
         let with_addr = move |mut e: ConnectError| {
@@ -1383,7 +1379,6 @@ mod tests {
 
         let mut connector = HttpConnector::new();
         connector.set_local_address(Some("::1".parse().unwrap()));
-        #[allow(deprecated)]
         connector.set_happy_eyeballs_timeout(None);
 
         let err = connect(
@@ -1598,12 +1593,10 @@ mod tests {
     }
 
     #[test]
-    fn test_deprecated_happy_eyeballs_timeout_still_works() {
+    fn test_happy_eyeballs_timeout_still_works() {
         let mut connector = HttpConnector::new();
-        #[allow(deprecated)]
         connector.set_happy_eyeballs_timeout(Some(Duration::from_millis(500)));
 
-        // Should still set the value (deprecated but functional)
         assert_eq!(
             connector.config.happy_eyeballs_timeout,
             Some(Duration::from_millis(500))
