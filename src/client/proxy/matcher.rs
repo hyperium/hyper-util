@@ -473,7 +473,7 @@ impl NoProxy {
         let host = crate::client::strip_ipv6_brackets(host);
         match host.parse::<IpAddr>() {
             // If we can parse an IP addr, then use it, otherwise, assume it is a domain
-            Ok(ip) => self.ips.contains(ip),
+            Ok(ip) => self.ips.contains(ip) || self.domains.0.iter().any(|d| d == "*"),
             Err(_) => self.domains.contains(host),
         }
     }
@@ -610,6 +610,8 @@ mod tests {
     fn test_no_proxy_wildcard() {
         let no_proxy = NoProxy::from_string("*");
         assert!(no_proxy.contains("any.where"));
+        assert!(no_proxy.contains("127.0.0.1"));
+        assert!(no_proxy.contains("[::1]"));
     }
 
     #[test]
