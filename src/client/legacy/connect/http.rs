@@ -9,11 +9,12 @@ use std::task::{self, Poll, ready};
 use std::time::Duration;
 
 use futures_util::future::Either;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use http::uri::{Scheme, Uri};
 use pin_project_lite::pin_project;
 use socket2::TcpKeepalive;
 use tokio::net::TcpStream;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 use tracing::{debug, trace, warn};
 
 use super::dns::{self, GaiResolver, Resolve, resolve};
@@ -92,6 +93,12 @@ struct Config {
     mark: Option<u32>,
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     tcp_user_timeout: Option<Duration>,
+    /// RFC 8305: Delay between staggered connection attempts.
+    /// When Some(_), enables RFC 8305 mode. When None (default), uses RFC 6555 mode.
+    connection_attempt_delay: Option<Duration>,
+    /// RFC 8305: Number of preferred family addresses before interleaving.
+    /// Clamped to 0..=8 to prevent fallback family starvation.
+    first_address_family_count: u8,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -252,6 +259,8 @@ impl<R> HttpConnector<R> {
                 mark: None,
                 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
                 tcp_user_timeout: None,
+                connection_attempt_delay: None,
+                first_address_family_count: 1,
             }),
             resolver,
         }
@@ -359,7 +368,12 @@ impl<R> HttpConnector<R> {
     /// If a domain resolves to multiple IP addresses, the timeout will be
     /// evenly divided across them.
     ///
+    /// If [`set_connection_attempt_delay`] enables RFC 8305 mode, the timeout
+    /// is not divided. It is a deadline for all connection attempts together.
+    ///
     /// Default is `None`.
+    ///
+    /// [`set_connection_attempt_delay`]: Self::set_connection_attempt_delay
     #[inline]
     pub fn set_connect_timeout(&mut self, dur: Option<Duration>) {
         self.config_mut().connect_timeout = dur;
@@ -380,6 +394,48 @@ impl<R> HttpConnector<R> {
     #[inline]
     pub fn set_happy_eyeballs_timeout(&mut self, dur: Option<Duration>) {
         self.config_mut().happy_eyeballs_timeout = dur;
+    }
+
+    /// Set the delay between connection attempts for [RFC 8305 (Happy Eyeballs v2)][RFC 8305].
+    ///
+    /// When set to `Some(duration)`, enables RFC 8305 mode:
+    /// - Addresses are interleaved by family (IPv6, IPv4, IPv6, IPv4, ...)
+    /// - New connection attempts start every `duration`, also between
+    ///   addresses of the same family
+    /// - If an attempt fails, the next attempt starts without waiting for
+    ///   the rest of `duration`
+    /// - Multiple connections race in parallel
+    /// - The connect timeout applies to all attempts together
+    ///
+    /// When `None` (default), uses RFC 6555 behavior with `happy_eyeballs_timeout`.
+    ///
+    /// Recommended value is `Some(Duration::from_millis(250))` per RFC 8305.
+    /// Values below 10ms are clamped to 10ms per RFC 8305 Section 5.
+    ///
+    /// [RFC 8305]: https://tools.ietf.org/html/rfc8305
+    #[inline]
+    pub fn set_connection_attempt_delay(&mut self, dur: Option<Duration>) {
+        self.config_mut().connection_attempt_delay = dur.map(|d| d.max(Duration::from_millis(10)));
+    }
+
+    /// Set the number of addresses from the preferred family to try before interleaving.
+    ///
+    /// This controls how many addresses from the preferred family (determined by
+    /// the first resolved address) are attempted before interleaving with the
+    /// fallback family.
+    ///
+    /// - `1` (default): `[v6_1, v4_1, v6_2, v4_2, ...]`
+    /// - `2`: `[v6_1, v6_2, v4_1, v6_3, v4_2, ...]`
+    /// - `0`: Immediately interleave starting with fallback family
+    ///
+    /// Values above 8 are clamped to 8 to prevent fallback family starvation.
+    ///
+    /// Only takes effect when RFC 8305 mode is enabled via [`set_connection_attempt_delay`].
+    ///
+    /// [`set_connection_attempt_delay`]: Self::set_connection_attempt_delay
+    #[inline]
+    pub fn set_first_address_family_count(&mut self, count: u8) {
+        self.config_mut().first_address_family_count = count.min(8);
     }
 
     /// Set that all socket have `SO_REUSEADDR` set to the supplied value `reuse_address`.
@@ -739,26 +795,38 @@ impl StdError for ConnectError {
     }
 }
 
-struct ConnectingTcp<'a> {
-    preferred: ConnectingTcpRemote,
-    fallback: Option<ConnectingTcpFallback>,
-    config: &'a Config,
+/// Connection state machine that supports both RFC 6555 and RFC 8305 modes.
+enum ConnectingTcp<'a> {
+    /// RFC 6555 mode: preferred/fallback with single delay
+    V1 {
+        preferred: ConnectingTcpRemote,
+        fallback: Option<ConnectingTcpFallback>,
+        config: &'a Config,
+    },
+    /// RFC 8305 mode: interleaved addresses with staggered attempts
+    V2(ConnectingTcpV2<'a>),
 }
 
 impl<'a> ConnectingTcp<'a> {
     fn new(remote_addrs: dns::SocketAddrs, config: &'a Config) -> Self {
+        // Use RFC 8305 mode if connection_attempt_delay is set
+        if let Some(delay) = config.connection_attempt_delay {
+            return ConnectingTcp::V2(ConnectingTcpV2::new(remote_addrs, delay, config));
+        }
+
+        // Otherwise use RFC 6555 mode (unchanged behavior)
         if let Some(fallback_timeout) = config.happy_eyeballs_timeout {
             let (preferred_addrs, fallback_addrs) = remote_addrs
                 .split_by_preference(config.local_address_ipv4, config.local_address_ipv6);
             if fallback_addrs.is_empty() {
-                return ConnectingTcp {
+                return ConnectingTcp::V1 {
                     preferred: ConnectingTcpRemote::new(preferred_addrs, config.connect_timeout),
                     fallback: None,
                     config,
                 };
             }
 
-            ConnectingTcp {
+            ConnectingTcp::V1 {
                 preferred: ConnectingTcpRemote::new(preferred_addrs, config.connect_timeout),
                 fallback: Some(ConnectingTcpFallback {
                     delay: tokio::time::sleep(fallback_timeout),
@@ -767,7 +835,7 @@ impl<'a> ConnectingTcp<'a> {
                 config,
             }
         } else {
-            ConnectingTcp {
+            ConnectingTcp::V1 {
                 preferred: ConnectingTcpRemote::new(
                     remote_addrs.filter_by_local_address(
                         config.local_address_ipv4,
@@ -779,6 +847,139 @@ impl<'a> ConnectingTcp<'a> {
                 config,
             }
         }
+    }
+}
+
+/// RFC 8305 Section 5: a new connection attempt must not start within
+/// 10 milliseconds of the previous attempt.
+const MIN_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+
+/// RFC 8305 (Happy Eyeballs v2) staggered connection state machine.
+struct ConnectingTcpV2<'a> {
+    addresses: dns::InterleavedAddrs,
+    total_addrs: usize,
+    connection_attempt_delay: Duration,
+    config: &'a Config,
+}
+
+type BoxTcpConnecting = Pin<Box<dyn Future<Output = Result<TcpStream, ConnectError>> + Send>>;
+
+impl<'a> ConnectingTcpV2<'a> {
+    fn new(
+        remote_addrs: dns::SocketAddrs,
+        connection_attempt_delay: Duration,
+        config: &'a Config,
+    ) -> Self {
+        let addresses = remote_addrs
+            .filter_by_local_address(config.local_address_ipv4, config.local_address_ipv6)
+            .interleave_by_family(config.first_address_family_count as usize);
+        let total_addrs = addresses.len();
+
+        Self {
+            addresses,
+            total_addrs,
+            connection_attempt_delay,
+            config,
+        }
+    }
+
+    /// Races the connection attempts and returns the first stream that connects.
+    ///
+    /// A new attempt starts each time the connection attempt delay elapses.
+    /// If an attempt fails, the next attempt starts without waiting for the
+    /// rest of the delay. The connect timeout is a deadline for the whole race,
+    /// so every attempt can run until that deadline.
+    async fn connect(mut self) -> Result<TcpStream, ConnectError> {
+        let deadline = self.config.connect_timeout.map(|t| Instant::now() + t);
+        let mut attempts = FuturesUnordered::new();
+        let mut next_attempt = pin!(tokio::time::sleep(Duration::ZERO));
+        let mut last_attempt_started = Instant::now();
+        let mut first_error = None;
+
+        std::future::poll_fn(|cx| {
+            loop {
+                while let Poll::Ready(Some(result)) = attempts.poll_next_unpin(cx) {
+                    match result {
+                        Ok(stream) => return Poll::Ready(Ok(stream)),
+                        Err(e) => {
+                            trace!(error = ?e, "connect error");
+                            first_error.get_or_insert(e);
+                            // Do not wait for the rest of the delay after a failure.
+                            let earliest = last_attempt_started + MIN_CONNECTION_ATTEMPT_DELAY;
+                            if earliest < next_attempt.deadline() {
+                                next_attempt.as_mut().reset(earliest);
+                            }
+                        }
+                    }
+                }
+
+                if self.addresses.len() > 0 && next_attempt.as_mut().poll(cx).is_ready() {
+                    let now = Instant::now();
+                    let remaining = deadline.map(|d| d.saturating_duration_since(now));
+                    if remaining == Some(Duration::ZERO) {
+                        // The connect timeout elapsed. Do not start more attempts.
+                        self.addresses.by_ref().for_each(drop);
+                        first_error.get_or_insert_with(|| {
+                            ConnectError::new(
+                                "tcp connect error",
+                                io::Error::new(io::ErrorKind::TimedOut, "connect timed out"),
+                            )
+                        });
+                        continue;
+                    }
+
+                    let delay = match self.start_attempt(remaining) {
+                        Ok(attempt) => {
+                            attempts.push(attempt);
+                            self.connection_attempt_delay
+                        }
+                        Err(e) => {
+                            trace!(error = ?e, "connect error");
+                            first_error.get_or_insert(e);
+                            MIN_CONNECTION_ATTEMPT_DELAY
+                        }
+                    };
+                    last_attempt_started = now;
+                    next_attempt.as_mut().reset(now + delay);
+                    continue;
+                }
+
+                if attempts.is_empty() && self.addresses.len() == 0 {
+                    return Poll::Ready(Err(first_error.take().unwrap_or_else(|| {
+                        ConnectError::new(
+                            "tcp connect error",
+                            io::Error::new(io::ErrorKind::NotConnected, "Network unreachable"),
+                        )
+                    })));
+                }
+
+                return Poll::Pending;
+            }
+        })
+        .await
+    }
+
+    /// Starts a connection attempt to the next address.
+    ///
+    /// The caller makes sure that at least one address is left.
+    fn start_attempt(
+        &mut self,
+        connect_timeout: Option<Duration>,
+    ) -> Result<BoxTcpConnecting, ConnectError> {
+        let addr = self.addresses.next().expect("an address is left");
+        debug!(
+            attempt = self.total_addrs - self.addresses.len(),
+            total_addrs = self.total_addrs,
+            %addr,
+            "Happy Eyeballs v2: starting connection",
+        );
+
+        let with_addr = move |mut e: ConnectError| {
+            e.addr = Some(addr);
+            e
+        };
+        let attempt = connect(&addr, self.config, connect_timeout).map_err(with_addr)?;
+        Ok(Box::pin(async move { attempt.await.map_err(with_addr) }))
     }
 }
 
@@ -866,7 +1067,7 @@ fn connect(
     addr: &SocketAddr,
     config: &Config,
     connect_timeout: Option<Duration>,
-) -> Result<impl Future<Output = Result<TcpStream, ConnectError>>, ConnectError> {
+) -> Result<impl Future<Output = Result<TcpStream, ConnectError>> + use<>, ConnectError> {
     // TODO(eliza): if Tokio's `TcpSocket` gains support for setting the
     // keepalive timeout, it would be nice to use that instead of socket2,
     // and avoid the unsafe `into_raw_fd`/`from_raw_fd` dance...
@@ -1006,35 +1207,42 @@ fn connect(
 }
 
 impl ConnectingTcp<'_> {
-    async fn connect(mut self) -> Result<TcpStream, ConnectError> {
-        match self.fallback {
-            None => self.preferred.connect(self.config).await,
-            Some(mut fallback) => {
-                let preferred_fut = pin!(self.preferred.connect(self.config));
-                let fallback_fut = pin!(fallback.remote.connect(self.config));
-                let fallback_delay = pin!(fallback.delay);
+    async fn connect(self) -> Result<TcpStream, ConnectError> {
+        match self {
+            ConnectingTcp::V1 {
+                mut preferred,
+                fallback,
+                config,
+            } => match fallback {
+                None => preferred.connect(config).await,
+                Some(mut fallback) => {
+                    let preferred_fut = pin!(preferred.connect(config));
+                    let fallback_fut = pin!(fallback.remote.connect(config));
+                    let fallback_delay = pin!(fallback.delay);
 
-                let (result, future) =
-                    match futures_util::future::select(preferred_fut, fallback_delay).await {
-                        Either::Left((result, _fallback_delay)) => {
-                            (result, Either::Right(fallback_fut))
-                        }
-                        Either::Right(((), preferred_fut)) => {
-                            // Delay is done, start polling both the preferred and the fallback
-                            futures_util::future::select(preferred_fut, fallback_fut)
-                                .await
-                                .factor_first()
-                        }
-                    };
+                    let (result, future) =
+                        match futures_util::future::select(preferred_fut, fallback_delay).await {
+                            Either::Left((result, _fallback_delay)) => {
+                                (result, Either::Right(fallback_fut))
+                            }
+                            Either::Right(((), preferred_fut)) => {
+                                // Delay is done, start polling both the preferred and the fallback
+                                futures_util::future::select(preferred_fut, fallback_fut)
+                                    .await
+                                    .factor_first()
+                            }
+                        };
 
-                if result.is_err() {
-                    // Fallback to the remaining future (could be preferred or fallback)
-                    // if we get an error
-                    future.await
-                } else {
-                    result
+                    if result.is_err() {
+                        // Fallback to the remaining future (could be preferred or fallback)
+                        // if we get an error
+                        future.await
+                    } else {
+                        result
+                    }
                 }
-            }
+            },
+            ConnectingTcp::V2(v2) => v2.connect().await,
         }
     }
 }
@@ -1057,7 +1265,7 @@ mod tests {
     use crate::client::legacy::connect::http::TcpKeepaliveConfig;
 
     use super::super::sealed::{Connect, ConnectSvc};
-    use super::HttpConnector;
+    use super::{ConnectingTcp, HttpConnector, dns};
 
     use super::set_port;
 
@@ -1172,6 +1380,26 @@ mod tests {
         let mut connector = HttpConnector::new();
         connector.set_local_address(Some("::1".parse().unwrap()));
         connector.set_happy_eyeballs_timeout(None);
+
+        let err = connect(
+            connector,
+            format!("http://127.0.0.1:{port}").parse().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(&*err.msg, "tcp connect error");
+    }
+
+    #[tokio::test]
+    async fn local_address_filters_incompatible_remote_addrs_with_happy_eyeballs_v2() {
+        use std::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+
+        let mut connector = HttpConnector::new();
+        connector.set_local_address(Some("::1".parse().unwrap()));
+        connector.set_connection_attempt_delay(Some(Duration::from_millis(250)));
 
         let err = connect(
             connector,
@@ -1302,5 +1530,360 @@ mod tests {
         let mut addr = SocketAddr::from(([0, 0, 0, 0], 0));
         set_port(&mut addr, 443, false);
         assert_eq!(addr.port(), 443);
+    }
+
+    #[test]
+    fn test_connection_attempt_delay_default() {
+        let connector = HttpConnector::new();
+        let connecting_tcp = ConnectingTcp::new(dns::SocketAddrs::new(vec![]), &connector.config);
+        // Default should be Happy Eyeballs v1 for backward compatibility
+        assert!(matches!(connecting_tcp, ConnectingTcp::V1 { .. }));
+    }
+
+    #[test]
+    fn test_set_connection_attempt_delay() {
+        let mut connector = HttpConnector::new();
+        connector.set_connection_attempt_delay(Some(Duration::from_millis(250)));
+        let connecting_tcp = ConnectingTcp::new(dns::SocketAddrs::new(vec![]), &connector.config);
+        // Setting connection_attempt_delay should use Happy Eyeballs v2
+        assert!(matches!(connecting_tcp, ConnectingTcp::V2 { .. }));
+    }
+
+    #[test]
+    fn test_connection_attempt_delay_clamped_to_10ms() {
+        let mut connector = HttpConnector::new();
+
+        // Setting 0ms should clamp to 10ms per RFC 8305
+        connector.set_connection_attempt_delay(Some(Duration::from_millis(0)));
+        assert_eq!(
+            connector.config.connection_attempt_delay,
+            Some(Duration::from_millis(10))
+        );
+
+        // Setting 5ms should clamp to 10ms
+        connector.set_connection_attempt_delay(Some(Duration::from_millis(5)));
+        assert_eq!(
+            connector.config.connection_attempt_delay,
+            Some(Duration::from_millis(10))
+        );
+
+        // Setting 100ms should stay 100ms
+        connector.set_connection_attempt_delay(Some(Duration::from_millis(100)));
+        assert_eq!(
+            connector.config.connection_attempt_delay,
+            Some(Duration::from_millis(100))
+        );
+
+        // Setting None should stay None
+        connector.set_connection_attempt_delay(None);
+        assert!(connector.config.connection_attempt_delay.is_none());
+    }
+
+    #[test]
+    fn test_first_address_family_count_clamped() {
+        let mut connector = HttpConnector::new();
+
+        // Setting 100 should clamp to 8
+        connector.set_first_address_family_count(100);
+        assert_eq!(connector.config.first_address_family_count, 8);
+
+        // Setting 0 should stay 0
+        connector.set_first_address_family_count(0);
+        assert_eq!(connector.config.first_address_family_count, 0);
+    }
+
+    #[test]
+    fn test_happy_eyeballs_timeout_still_works() {
+        let mut connector = HttpConnector::new();
+        connector.set_happy_eyeballs_timeout(Some(Duration::from_millis(500)));
+
+        assert_eq!(
+            connector.config.happy_eyeballs_timeout,
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    /// Returns true if Happy Eyeballs v2 tests can run on this system.
+    /// Checks: IPv4 localhost bindable, IPv6 available, RFC 6666 prefix routable.
+    fn can_run_happy_eyeballs_v2_test() -> bool {
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+
+        // Check IPv4 localhost
+        if TcpListener::bind("127.0.0.1:0").is_err() {
+            eprintln!("IPv4 localhost not bindable");
+            return false;
+        }
+
+        // Check IPv6 localhost
+        if TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("IPv6 localhost not bindable");
+            return false;
+        }
+
+        // Check RFC 6666 discard prefix is routable (connection should timeout, not "no route")
+        let addr: SocketAddr = "[100::1]:80".parse().unwrap();
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => true, // Good - routable but blackholed
+            Err(e) if e.kind() == std::io::ErrorKind::NetworkUnreachable => {
+                // No route
+                eprintln!("No route to RFC 6666 discard prefix");
+                false
+            }
+            _ => true, // Other errors (connection refused, etc.) - assume routable
+        }
+    }
+
+    /// Returns true if a connection to the RFC 6666 discard prefix times out.
+    ///
+    /// Some networks reject the connection at once instead of dropping the
+    /// packets. Tests that need an address that never answers must check this.
+    fn discard_prefix_is_silent() -> bool {
+        let addr: std::net::SocketAddr = "[100::1]:80".parse().unwrap();
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => true,
+            result => {
+                eprintln!("RFC 6666 discard prefix is not silent: {result:?}");
+                false
+            }
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn test_happy_eyeballs_v2_staggered_fallback() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        if !can_run_happy_eyeballs_v2_test() {
+            eprintln!(
+                "Skipping test_happy_eyeballs_v2_staggered_fallback: network requirements not met"
+            );
+            return;
+        }
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+
+        let _handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = server.accept().await;
+        }));
+
+        let addrs = vec![
+            // Blackhole IPv6 address (will timeout)
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1)), port),
+            // IPv4 localhost (will succeed)
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        ];
+
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connection_attempt_delay(Some(Duration::from_millis(250)));
+
+        let connecting =
+            super::ConnectingTcp::new(dns::SocketAddrs::new(addrs), &http_connector.config);
+        assert!(matches!(connecting, super::ConnectingTcp::V2 { .. }));
+        let result = connecting.connect().await;
+        assert_eq!(
+            result.unwrap().peer_addr().unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn test_happy_eyeballs_v2_immediate_success() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        if !can_run_happy_eyeballs_v2_test() {
+            eprintln!(
+                "Skipping test_happy_eyeballs_v2_immediate_success: network requirements not met"
+            );
+            return;
+        }
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let _handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = server.accept().await;
+        }));
+
+        // IPv4 first (will succeed immediately) - no stagger delay needed
+        let addrs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1)), port),
+        ];
+
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connection_attempt_delay(Some(Duration::from_millis(250)));
+
+        let connecting =
+            super::ConnectingTcp::new(dns::SocketAddrs::new(addrs), &http_connector.config);
+        assert!(matches!(connecting, super::ConnectingTcp::V2 { .. }));
+        let result = connecting.connect().await;
+        assert_eq!(
+            result.unwrap().peer_addr().unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn test_happy_eyeballs_v2_timeout() {
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+        if !can_run_happy_eyeballs_v2_test() {
+            eprintln!("Skipping test_happy_eyeballs_v2_timeout: network requirements not met");
+            return;
+        }
+
+        // All blackhole IPv6 addresses (will timeout)
+        let addrs = vec![
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1)), 4242),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 2)), 4242),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 3)), 4242),
+        ];
+
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connection_attempt_delay(Some(Duration::from_millis(250)));
+        http_connector.set_connect_timeout(Some(Duration::from_secs(2)));
+
+        let connecting =
+            super::ConnectingTcp::new(dns::SocketAddrs::new(addrs), &http_connector.config);
+        assert!(matches!(connecting, super::ConnectingTcp::V2 { .. }));
+        let result = connecting.connect().await;
+        assert_eq!(result.unwrap_err().msg, "tcp connect error");
+    }
+
+    /// A silent address must not delay the next address of the same family
+    /// by its share of the connect timeout (RFC 8305 Section 5).
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn test_happy_eyeballs_v2_staggers_within_family() {
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+        use std::time::Instant;
+
+        if !can_run_happy_eyeballs_v2_test() || !discard_prefix_is_silent() {
+            eprintln!(
+                "Skipping test_happy_eyeballs_v2_staggers_within_family: network requirements not met"
+            );
+            return;
+        }
+
+        let server = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let _handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                let _ = server.accept().await;
+            }
+        }));
+
+        let silent = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1)), port);
+        let local = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+
+        for connect_timeout in [Duration::from_secs(2), Duration::from_secs(8)] {
+            let mut http_connector = HttpConnector::new();
+            http_connector.set_connection_attempt_delay(Some(Duration::from_millis(250)));
+            http_connector.set_connect_timeout(Some(connect_timeout));
+
+            let connecting = super::ConnectingTcp::new(
+                dns::SocketAddrs::new(vec![silent, local]),
+                &http_connector.config,
+            );
+            let start = Instant::now();
+            let stream = connecting.connect().await.unwrap();
+            let elapsed = start.elapsed();
+
+            assert_eq!(stream.peer_addr().unwrap(), local);
+            // RFC 6555 mode needs half of the connect timeout (1 s and 4 s) here.
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "connect_timeout {connect_timeout:?}: connected after {elapsed:?}"
+            );
+        }
+    }
+
+    /// If an attempt fails while others are in flight, the next attempt
+    /// starts without waiting for the rest of the connection attempt delay.
+    #[cfg_attr(miri, ignore)]
+    // Windows retries the SYN after a reset, so a refused connection to a
+    // closed local port does not fail at once.
+    #[cfg_attr(windows, ignore = "a refused connection is slow to fail on Windows")]
+    #[tokio::test]
+    async fn test_happy_eyeballs_v2_failed_attempt_starts_next() {
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+        use std::time::Instant;
+
+        if !can_run_happy_eyeballs_v2_test() || !discard_prefix_is_silent() {
+            eprintln!(
+                "Skipping test_happy_eyeballs_v2_failed_attempt_starts_next: network requirements not met"
+            );
+            return;
+        }
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = server.local_addr().unwrap();
+        let _handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = server.accept().await;
+        }));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let silent = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1)), 80);
+
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connection_attempt_delay(Some(Duration::from_secs(1)));
+
+        // Attempt order: silent (t = 0), closed (t = 1 s, refused), open.
+        let connecting = super::ConnectingTcp::new(
+            dns::SocketAddrs::new(vec![silent, closed, open]),
+            &http_connector.config,
+        );
+        let start = Instant::now();
+        let stream = connecting.connect().await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(stream.peer_addr().unwrap(), open);
+        // Waiting for the full delay after the refused attempt takes 2 s.
+        assert!(
+            elapsed < Duration::from_millis(1600),
+            "connected after {elapsed:?}"
+        );
+    }
+
+    /// The connect timeout is a deadline for all attempts together. It is not
+    /// divided across the addresses.
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn test_happy_eyeballs_v2_connect_timeout_is_overall_deadline() {
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+        use std::time::Instant;
+
+        if !can_run_happy_eyeballs_v2_test() || !discard_prefix_is_silent() {
+            eprintln!(
+                "Skipping test_happy_eyeballs_v2_connect_timeout_is_overall_deadline: network requirements not met"
+            );
+            return;
+        }
+
+        let addrs = (1..=4)
+            .map(|i| SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, i)), 80))
+            .collect();
+
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connection_attempt_delay(Some(Duration::from_millis(100)));
+        http_connector.set_connect_timeout(Some(Duration::from_secs(1)));
+
+        let connecting =
+            super::ConnectingTcp::new(dns::SocketAddrs::new(addrs), &http_connector.config);
+        let start = Instant::now();
+        let err = connecting.connect().await.unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert_eq!(err.msg, "tcp connect error");
+        // With a divided timeout (250 ms each), the last attempt ends at 550 ms.
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(1500),
+            "failed after {elapsed:?}"
+        );
     }
 }
