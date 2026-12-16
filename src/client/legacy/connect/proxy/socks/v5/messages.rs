@@ -111,6 +111,10 @@ impl TryFrom<&mut &[u8]> for NegotiationRes {
 
 impl AuthenticationReq<'_> {
     pub fn write_to_buf(&self, buf: &mut BytesMut) -> Result<usize, SerializeError> {
+        if self.0.len() > 255 || self.1.len() > 255 {
+            return Err(SerializeError::WouldOverflow);
+        }
+
         if buf.capacity() - buf.len() < 3 + self.0.len() + self.1.len() {
             return Err(SerializeError::WouldOverflow);
         }
@@ -439,6 +443,22 @@ mod test {
         let n = ProxyReq(&addr).write_to_buf(&mut buf).unwrap();
         assert_eq!(n, buf.len());
         assert_eq!(&buf[..], &expected[..]);
+    }
+
+    #[test]
+    fn authentication_req_longer_than_255_bytes() {
+        let long = "é".repeat(200);
+        let mut buf = BytesMut::with_capacity(1024);
+
+        let err = AuthenticationReq(&long, "pass")
+            .write_to_buf(&mut buf)
+            .unwrap_err();
+        assert!(matches!(err, SerializeError::WouldOverflow));
+
+        let err = AuthenticationReq("user", &long)
+            .write_to_buf(&mut buf)
+            .unwrap_err();
+        assert!(matches!(err, SerializeError::WouldOverflow));
     }
 
     #[test]
