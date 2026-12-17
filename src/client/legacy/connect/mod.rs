@@ -75,7 +75,11 @@ use ::http::Extensions;
 
 #[cfg(all(
     feature = "tokio",
-    not(any(target_family = "wasm", target_os = "fuchsia"))
+    not(target_os = "fuchsia"),
+    any(
+        not(target_family = "wasm"),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
 ))]
 pub use self::http::{HttpConnector, HttpInfo};
 
