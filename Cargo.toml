@@ -51,7 +51,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 # Keep the built-in TCP connector available where Tokio networking is supported.
 # Cargo resolver 2 or newer keeps these dependency features off other targets.
-[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies]
+[target.'cfg(not(any(all(target_family = "wasm", target_os = "unknown"), target_os = "fuchsia")))'.dependencies]
 libc = { version = "0.2", optional = true }
 socket2 = { version = "0.6", optional = true, features = ["all"] }
 tokio = { version = "1.49", optional = true, default-features = false, features = ["net"] }

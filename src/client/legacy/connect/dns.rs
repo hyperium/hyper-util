@@ -30,10 +30,22 @@ use std::{fmt, io, vec};
 use tokio::task::JoinHandle;
 use tower_service::Service;
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 pub(super) use self::sealed::Resolve;
 
 /// A domain name to resolve into IP addresses.
@@ -183,7 +195,13 @@ pub(super) struct SocketAddrs {
     iter: vec::IntoIter<SocketAddr>,
 }
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 impl SocketAddrs {
     pub(super) fn new(addrs: Vec<SocketAddr>) -> Self {
         SocketAddrs {
@@ -287,12 +305,24 @@ impl SocketAddrs {
 /// > Count" and can be a configurable value.
 ///
 /// [RFC 8305, Section 4]: https://www.rfc-editor.org/info/rfc8305/#section-4
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 pub(super) struct InterleavedAddrs {
     inner: vec::IntoIter<SocketAddr>,
 }
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 impl InterleavedAddrs {
     fn new(addrs: SocketAddrs, first_family_count: usize) -> Self {
         let addrs: Vec<_> = addrs.iter.collect();
@@ -340,7 +370,13 @@ impl InterleavedAddrs {
     }
 }
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 impl Iterator for InterleavedAddrs {
     type Item = SocketAddr;
 
@@ -355,7 +391,13 @@ impl Iterator for InterleavedAddrs {
     }
 }
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 impl ExactSizeIterator for InterleavedAddrs {
     #[inline]
     fn len(&self) -> usize {
@@ -371,7 +413,13 @@ impl Iterator for SocketAddrs {
     }
 }
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 mod sealed {
     use std::task::{self, Poll};
 
@@ -408,7 +456,13 @@ mod sealed {
     }
 }
 
-#[cfg(not(any(target_family = "wasm", target_os = "fuchsia")))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 pub(super) async fn resolve<R>(resolver: &mut R, name: Name) -> Result<R::Addrs, R::Error>
 where
     R: Resolve,
@@ -417,7 +471,13 @@ where
     resolver.resolve(name).await
 }
 
-#[cfg(all(test, not(any(target_family = "wasm", target_os = "fuchsia"))))]
+#[cfg(all(
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
+))]
 mod tests {
     use super::*;
 
