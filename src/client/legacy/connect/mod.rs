@@ -77,7 +77,7 @@ use ::http::Extensions;
     feature = "tokio",
     not(target_os = "fuchsia"),
     any(
-        not(target_family = "wasm"),
+        not(all(target_family = "wasm", target_os = "unknown"),
         all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
     )
 ))]
