@@ -87,7 +87,11 @@ pub use self::http::{HttpConnector, HttpInfo};
 pub mod dns;
 #[cfg(all(
     feature = "tokio",
-    not(any(target_family = "wasm", target_os = "fuchsia"))
+    not(target_os = "fuchsia"),
+    any(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))
+    )
 ))]
 mod http;
 
