@@ -199,6 +199,10 @@ where
         .await
         .map_err(TunnelError::Io)?;
 
+    std::future::poll_fn(|cx| Pin::new(&mut conn).poll_flush(cx))
+        .await
+        .map_err(TunnelError::Io)?;
+
     let mut buf = [0; 8192];
     let mut pos = 0;
 
@@ -262,7 +266,7 @@ impl std::error::Error for TunnelError {
 mod tests {
     use std::time::Duration;
 
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{Headers, TunnelError, tunnel};
     use crate::rt::TokioIo;
@@ -316,5 +320,26 @@ mod tests {
     async fn malformed_status_is_rejected() {
         let err = handshake(b"HTTP/1.1 2000 OK\r\n\r\n").await.unwrap_err();
         assert!(matches!(err, TunnelError::TunnelUnsuccessful));
+    }
+
+    #[tokio::test]
+    async fn request_is_flushed_before_waiting_for_response() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(server.read_u8().await.unwrap());
+            }
+            server.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        });
+
+        let conn = TokioIo::new(tokio::io::BufWriter::new(client));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            tunnel(conn, "example.com", 443, &Headers::Empty),
+        )
+        .await
+        .expect("request should reach the proxy")
+        .expect("200 response should establish the tunnel");
     }
 }
