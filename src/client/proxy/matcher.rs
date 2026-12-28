@@ -52,6 +52,11 @@ pub struct Builder {
     pub(super) no: String,
 }
 
+enum BuildMode {
+    Strict,
+    SkipErrors,
+}
+
 #[derive(Clone)]
 enum Auth {
     Empty,
@@ -93,7 +98,7 @@ impl Matcher {
     /// - `HTTP_PROXY`/`http_proxy`
     /// - `NO_PROXY`/`no_proxy`
     pub fn from_env() -> Self {
-        Builder::from_env().build()
+        Builder::from_env().build_lossy()
     }
 
     /// Create a matcher from the environment or system.
@@ -107,7 +112,7 @@ impl Matcher {
     /// use `from_env` if you do not want the values to change based on an
     /// enabled feature.
     pub fn from_system() -> Self {
-        Builder::from_system().build()
+        Builder::from_system().build_lossy()
     }
 
     /// Start a builder to configure a matcher.
@@ -172,7 +177,7 @@ impl Intercept {
     /// # let uri = http::Uri::from_static("https://hyper.rs");
     /// let m = Matcher::builder()
     ///     .all("https://Aladdin:opensesame@localhost:8887")
-    ///     .build();
+    ///     .build_strict().unwrap();
     ///
     /// let proxy = m.intercept(&uri).expect("example");
     /// let auth = proxy.basic_auth().expect("example");
@@ -198,7 +203,7 @@ impl Intercept {
     /// # let uri = http::Uri::from_static("https://hyper.rs");
     /// let m = Matcher::builder()
     ///     .all("socks5h://Aladdin:opensesame@localhost:8887")
-    ///     .build();
+    ///     .build_strict().unwrap();
     ///
     /// let proxy = m.intercept(&uri).expect("example");
     /// let auth = proxy.raw_auth().expect("example");
@@ -300,23 +305,53 @@ impl Builder {
         self
     }
 
-    /// Construct a [`Matcher`] using the configured values.
+    /// Equivalent to [`Self::build_lossy`].
+    #[deprecated(note = "use `build_strict()` or `build_lossy()`")]
     pub fn build(self) -> Matcher {
+        self.build_lossy()
+    }
+
+    /// Construct a matcher, ignoring invalid proxy values.
+    ///
+    /// An invalid HTTP or HTTPS proxy falls back to the all-destinations
+    /// proxy. Without a valid fallback, requests may connect directly.
+    /// Use [`Self::build_strict`] to reject invalid configuration.
+    pub fn build_lossy(self) -> Matcher {
+        self.build_inner(BuildMode::SkipErrors)
+            .expect("invalid proxies are ignored")
+    }
+
+    /// Construct a matcher, rejecting any non-empty proxy value that cannot
+    /// be parsed or uses an unsupported scheme, even if a fallback is set.
+    ///
+    /// Empty values are treated as unset. The no-proxy filter is unchanged.
+    pub fn build_strict(self) -> Result<Matcher, builder::InvalidProxy> {
+        self.build_inner(BuildMode::Strict)
+    }
+
+    fn build_inner(self, mode: BuildMode) -> Result<Matcher, builder::InvalidProxy> {
         if self.is_cgi {
-            return Matcher {
+            return Ok(Matcher {
                 http: None,
                 https: None,
                 no: NoProxy::empty(),
-            };
+            });
         }
 
-        let all = parse_env_uri(&self.all);
+        let parse = |value: &str, setting| {
+            let proxy = parse_env_uri(value);
+            if matches!(mode, BuildMode::Strict) && !value.is_empty() && proxy.is_none() {
+                return Err(builder::InvalidProxy { setting });
+            }
+            Ok(proxy)
+        };
+        let all = parse(&self.all, "all")?;
 
-        Matcher {
-            http: parse_env_uri(&self.http).or_else(|| all.clone()),
-            https: parse_env_uri(&self.https).or(all),
+        Ok(Matcher {
+            http: parse(&self.http, "http")?.or_else(|| all.clone()),
+            https: parse(&self.https, "https")?.or(all),
             no: NoProxy::from_string(&self.no),
-        }
+        })
     }
 }
 
@@ -546,6 +581,22 @@ fn strip_trailing_dot(name: &str) -> &str {
 }
 
 mod builder {
+    use std::fmt;
+
+    // A configured proxy could not be used by the matcher.
+    #[derive(Debug)]
+    pub struct InvalidProxy {
+        pub(super) setting: &'static str,
+    }
+
+    impl fmt::Display for InvalidProxy {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "invalid proxy setting {:?}", self.setting)
+        }
+    }
+
+    impl std::error::Error for InvalidProxy {}
+
     /// A type that can used as a `Builder` value.
     ///
     /// Private and sealed, only visible in docs.
@@ -701,11 +752,79 @@ mod tests {
         ($($n:ident = $v:expr,)*) => ({Builder {
             $($n: $v.into(),)*
             ..Builder::default()
-        }.build()});
+        }.build_lossy()});
     }
 
     fn intercept(p: &Matcher, u: &str) -> Intercept {
         p.intercept(&u.parse().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn build_strict_rejects_invalid_proxies() {
+        let long = format!("http://proxy.invalid/{}", "a".repeat(65535));
+        for value in [
+            "socks5h://exa%6Dple.invalid:9050",
+            "socks5h://b%C3%BCcher.example:9050",
+            &long,
+            "ftp://proxy.invalid",
+            "/missing-authority",
+        ] {
+            assert_eq!(
+                Matcher::builder()
+                    .all(value)
+                    .build_strict()
+                    .unwrap_err()
+                    .to_string(),
+                r#"invalid proxy setting "all""#
+            );
+            assert_eq!(
+                Matcher::builder()
+                    .http(value)
+                    .build_strict()
+                    .unwrap_err()
+                    .to_string(),
+                r#"invalid proxy setting "http""#
+            );
+            assert_eq!(
+                Matcher::builder()
+                    .https(value)
+                    .build_strict()
+                    .unwrap_err()
+                    .to_string(),
+                r#"invalid proxy setting "https""#
+            );
+        }
+    }
+
+    #[test]
+    fn build_strict_rejects_invalid_override_without_exposing_credentials() {
+        let builder = || {
+            Matcher::builder()
+                .all("http://fallback")
+                .http("ftp://user:secret@proxy")
+        };
+        let err = builder().build_strict().unwrap_err();
+        assert_eq!(err.to_string(), r#"invalid proxy setting "http""#);
+        assert!(!format!("{err:?}").contains("secret"));
+        assert_eq!(
+            intercept(&builder().build_lossy(), "http://example.com").uri(),
+            "http://fallback"
+        );
+    }
+
+    #[test]
+    fn build_strict_preserves_fallback_and_exclusions() {
+        let m = Matcher::builder()
+            .all("socks5h://proxy:9050")
+            .http("")
+            .no("localhost")
+            .build_strict()
+            .unwrap();
+        assert_eq!(
+            intercept(&m, "http://example.com").uri(),
+            "socks5h://proxy:9050/"
+        );
+        assert!(m.intercept(&"https://localhost".parse().unwrap()).is_none());
     }
 
     #[test]
@@ -792,7 +911,7 @@ mod tests {
         let mut builder = Matcher::builder();
         builder.is_cgi = true;
         builder.http = "http://never.gonna.let.you.go".into();
-        let m = builder.build();
+        let m = builder.build_lossy();
 
         assert!(m.intercept(&"http://rick.roll".parse().unwrap()).is_none());
     }
