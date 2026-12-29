@@ -1,10 +1,13 @@
 #![cfg(all(feature = "client-legacy", feature = "client-proxy"))]
 
+use std::sync::{Arc, Mutex};
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tower_service::Service;
 
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5, Tunnel};
 
 #[cfg(not(miri))]
@@ -340,6 +343,126 @@ async fn test_socks_v5_with_locally_resolved_domain_works() {
 
     t1.await.expect("task - client");
     t2.await.expect("task - proxy");
+}
+
+#[cfg(not(miri))]
+#[tokio::test]
+async fn test_socks_v5_with_locally_resolved_domain_and_custom_resolver_works() {
+    let proxy_tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let proxy_addr = proxy_tcp.local_addr().expect("local_addr");
+    let proxy_addr = format!("http://{proxy_addr}").parse().expect("uri");
+
+    #[derive(Clone)]
+    struct LoggingResolver {
+        resolutions: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Service<Name> for LoggingResolver {
+        type Response = std::vec::IntoIter<std::net::SocketAddr>;
+        type Error = tokio::io::Error;
+        type Future =
+            std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), tokio::io::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, name: Name) -> Self::Future {
+            let resolutions = Arc::clone(&self.resolutions);
+            Box::pin(async move {
+                {
+                    let mut guard = resolutions.lock().unwrap();
+                    guard.push(name.as_str().to_owned());
+                }
+                Ok(vec![std::net::SocketAddr::new(
+                    // from the RFC 5737 documentation space
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                    0,
+                )]
+                .into_iter())
+            })
+        }
+    }
+
+    let resolutions = Arc::new(Mutex::new(Vec::new()));
+    let resolver = LoggingResolver {
+        resolutions: Arc::clone(&resolutions),
+    };
+
+    let mut connector =
+        SocksV5::new_with_resolver_for_local_dns(proxy_addr, HttpConnector::new(), resolver)
+            .with_auth("user".into(), "pass".into());
+
+    // Client
+    //
+    // Will use `SocksV5` to establish proxy tunnel.
+    // Will send "Hello World!" to the target and receive "Goodbye!" back.
+    let t1 = tokio::spawn(async move {
+        let mut conn = connector
+            .call("https://hyper.rs:443".try_into().unwrap())
+            .await
+            .expect("tunnel")
+            .into_inner();
+        conn.write(b"Hello World!").await.expect("send");
+        conn.shutdown().await.expect("shutdown");
+        let mut buf = Vec::new();
+        conn.read_to_end(&mut buf).await.expect("read from proxy");
+        buf
+    });
+
+    // Proxy
+    //
+    // Will receive CONNECT command from client.
+    // Reads body from client and echos back a fake response of "Goodbye!"
+    let t2 = tokio::spawn(async move {
+        let (mut to_client, _) = proxy_tcp.accept().await.expect("accept");
+        let mut buf = [0u8; 513];
+
+        // negotiation req/res
+        let n = to_client.read(&mut buf).await.expect("read 1");
+        assert_eq!(&buf[..n], [0x05, 0x01, 0x02]);
+
+        to_client.write_all(&[0x05, 0x02]).await.expect("write 1");
+
+        // auth req/res
+        let n = to_client.read(&mut buf).await.expect("read 2");
+        let [u1, u2, u3, u4] = b"user";
+        let [p1, p2, p3, p4] = b"pass";
+        let message = [0x01, 0x04, *u1, *u2, *u3, *u4, 0x04, *p1, *p2, *p3, *p4];
+        assert_eq!(&buf[..n], message);
+
+        to_client.write_all(&[0x01, 0x00]).await.expect("write 2");
+
+        // command req/res
+        let n = to_client.read(&mut buf).await.expect("read 3");
+        let message = [0x05, 0x01, 0x00];
+        assert_eq!(&buf[..3], message);
+        assert!(buf[3] == 0x01);
+        assert_eq!(n, 4 + 4 * (buf[3] as usize) + 2);
+        assert_eq!(&buf[4..8], &[192, 0, 2, 1]); // IP address from above
+        assert_eq!(&buf[8..10], [1, 187]); // 443 in big-endian
+
+        let message = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        to_client.write_all(&message).await.expect("write 3");
+        let mut out = Vec::new();
+        to_client.read_to_end(&mut out).await.expect("read 4");
+        to_client.write_all(b"Goodbye!").await.expect("write 4");
+        to_client.shutdown().await.expect("shutdown");
+        out
+    });
+
+    let from_proxy = t1.await.expect("task - client");
+    assert_eq!(from_proxy, b"Goodbye!");
+    let from_client = t2.await.expect("task - proxy");
+    assert_eq!(from_client, b"Hello World!");
+
+    assert_eq!(
+        resolutions.lock().unwrap().as_slice(),
+        &["hyper.rs".to_owned()]
+    );
 }
 
 #[cfg(not(miri))]

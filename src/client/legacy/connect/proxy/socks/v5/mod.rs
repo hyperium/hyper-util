@@ -4,7 +4,7 @@ pub use errors::*;
 pub(super) mod messages;
 use messages::*;
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::task::{Context, Poll};
 
 use http::Uri;
@@ -14,6 +14,7 @@ use tower_service::Service;
 use bytes::BytesMut;
 
 use super::{Handshaking, SocksError};
+use crate::client::legacy::connect::dns::{GaiResolver, Resolve, resolve};
 
 /// Tunnel Proxy via SOCKSv5
 ///
@@ -21,15 +22,16 @@ use super::{Handshaking, SocksError};
 /// another connector, and after getting an underlying connection, it establishes
 /// a TCP tunnel over it using SOCKSv5.
 #[derive(Debug, Clone)]
-pub struct SocksV5<C> {
+pub struct SocksV5<C, R = GaiResolver> {
     inner: C,
-    config: SocksConfig,
+    config: SocksConfig<R>,
 }
 
 #[derive(Debug, Clone)]
-pub struct SocksConfig {
+pub struct SocksConfig<R = GaiResolver> {
     proxy: Uri,
     proxy_auth: Option<(String, String)>,
+    resolver: R,
 
     local_dns: bool,
     optimistic: bool,
@@ -45,6 +47,29 @@ enum State {
     ReadingProxyRes,
 }
 
+impl<C, R: Resolve> SocksV5<C, R> {
+    /// Create a new SOCKSv5 handshake service.
+    ///
+    /// Wraps an underlying connector and stores the address of a tunneling
+    /// proxying server.
+    ///
+    /// A `SocksV5` can then be called with any destination. The `dst` passed to
+    /// `call` will not be used to create the underlying connection, but will
+    /// be used in a SOCKS handshake with the proxy destination.
+    ///
+    /// The resolver is only used if `local_dns` is true (which is set by
+    /// default when this constructor is used); otherwise, the SOCKS server
+    /// handles name resolution itself.
+    pub fn new_with_resolver_for_local_dns(proxy_dst: Uri, connector: C, resolver: R) -> Self {
+        let config = SocksConfig::new(proxy_dst, resolver, true);
+
+        Self {
+            inner: connector,
+            config,
+        }
+    }
+}
+
 impl<C> SocksV5<C> {
     /// Create a new SOCKSv5 handshake service.
     ///
@@ -57,10 +82,12 @@ impl<C> SocksV5<C> {
     pub fn new(proxy_dst: Uri, connector: C) -> Self {
         Self {
             inner: connector,
-            config: SocksConfig::new(proxy_dst),
+            config: SocksConfig::new(proxy_dst, GaiResolver::new(), false),
         }
     }
+}
 
+impl<C, R> SocksV5<C, R> {
     /// Use User/Pass authentication method during handshake.
     ///
     /// Username and Password must be maximum of 255 characters each.
@@ -75,7 +102,7 @@ impl<C> SocksV5<C> {
     /// Resolve domain names locally on the client, rather than on the proxy server.
     ///
     /// Disabled by default as local resolution of domain names can be detected as a
-    /// DNS leak.
+    /// DNS leak. Enabled automatically if a custom resolver was passed.
     pub fn local_dns(mut self, local_dns: bool) -> Self {
         self.config.local_dns = local_dns;
         self
@@ -96,18 +123,24 @@ impl<C> SocksV5<C> {
     }
 }
 
-impl SocksConfig {
-    fn new(proxy: Uri) -> Self {
+impl<R: Resolve> SocksConfig<R> {
+    fn new(proxy: Uri, resolver: R, local_dns: bool) -> Self {
         Self {
             proxy,
             proxy_auth: None,
+            resolver,
 
-            local_dns: false,
+            local_dns,
             optimistic: false,
         }
     }
 
-    async fn execute<T, E>(self, mut conn: T, host: String, port: u16) -> Result<T, SocksError<E>>
+    async fn execute<T, E>(
+        mut self,
+        mut conn: T,
+        host: String,
+        port: u16,
+    ) -> Result<T, SocksError<E>>
     where
         T: Read + Write + Unpin,
     {
@@ -115,10 +148,12 @@ impl SocksConfig {
             Ok(ip) => Address::Socket(SocketAddr::new(ip, port)),
             Err(_) if host.len() <= 255 => {
                 if self.local_dns {
-                    let socket = (host, port)
-                        .to_socket_addrs()?
-                        .next()
-                        .ok_or(SocksError::DnsFailure)?;
+                    let name = host.parse().map_err(|_| SocksError::MissingHost)?;
+                    let addrs = resolve(&mut self.resolver, name)
+                        .await
+                        .map_err(|_| SocksError::DnsFailure)?;
+                    let addr = addrs.into_iter().next().ok_or(SocksError::DnsFailure)?.ip();
+                    let socket = SocketAddr::new(addr, port);
 
                     Address::Socket(socket)
                 } else {
@@ -240,12 +275,14 @@ impl SocksConfig {
     }
 }
 
-impl<C> Service<Uri> for SocksV5<C>
+impl<C, R> Service<Uri> for SocksV5<C, R>
 where
     C: Service<Uri>,
     C::Future: Send + 'static,
     C::Response: Read + Write + Unpin + Send + 'static,
     C::Error: Send + 'static,
+    R: Resolve + Clone + Send + 'static,
+    <R as Resolve>::Future: Send,
 {
     type Response = C::Response;
     type Error = SocksError<C::Error>;
