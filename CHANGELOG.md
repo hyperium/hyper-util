@@ -1,3 +1,14 @@
+# 0.1.23 (2026-12-29)
+
+- Add opt-in Happy Eyeballs v2 (RFC 8305) support to `HttpConnector` via `set_connection_attempt_delay()` and `set_first_address_family_count()`.
+- Add `build_strict()` and `build_lossy()` to `client::proxy::matcher::Builder` to reject or ignore invalid proxy settings. Deprecate `build()` in favor of `build_lossy()`.
+
+- Fix `NO_PROXY=*` to match IP addresses too.
+- Fix `NO_PROXY` matching to ignore trailing dots in hostnames.
+- Fix SOCKS5 authentication to reject usernames or passwords longer than 255 bytes.
+- Fix `rt::write_all()` to return `WriteZero` when a write makes no progress.
+
+
 # 0.1.22 (2026-12-09)
 
 - Add `client::legacy::HttpConnector::set_linger()` to configure `SO_LINGER`.
