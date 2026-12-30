@@ -394,7 +394,7 @@ fn parse_env_uri(val: &str) -> Option<Intercept> {
 
     let authority = uri.authority()?;
 
-    if let Some((userinfo, host_port)) = authority.as_str().split_once('@') {
+    if let Some((userinfo, host_port)) = authority.as_str().rsplit_once('@') {
         let (user, pass) = match userinfo.split_once(':') {
             Some((user, pass)) => (user, Some(pass)),
             None => (userinfo, None),
@@ -876,6 +876,18 @@ mod tests {
         assert_eq!(
             proxy.basic_auth().expect("basic_auth"),
             "Basic QWxhZGRpbjpvcGVuc2VzYW1l"
+        );
+    }
+
+    #[test]
+    fn test_parse_http_auth_with_at_sign_in_password() {
+        let p = p! { all = "http://user:p@ss@y.ep:8080", };
+        let proxy = intercept(&p, "https://example.local");
+        assert_eq!(proxy.uri(), "http://y.ep:8080");
+        // Basic user:p@ss
+        assert_eq!(
+            proxy.basic_auth().expect("basic_auth"),
+            "Basic dXNlcjpwQHNz"
         );
     }
 
